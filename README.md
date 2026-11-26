@@ -1,5 +1,5 @@
 # libplacebo-obs-plugin
-
+* work in progress with assistance from Gemini AI
 
 # Setup
 * copy content of dist to obs-plugins/64bit
