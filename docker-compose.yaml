@@ -1,0 +1,19 @@
+services:
+  builder:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        OBS_VERSION: "33.0.3"
+    image: obs-placebo-shader-builder:33.0.3
+    volumes:
+      - .:/src
+    command: |
+      bash -c '
+        set -euo pipefail
+        rm -rf dist
+        mkdir -p dist
+        x86_64-w64-mingw32-gcc -O2 -shared -std=c17 -Wall -Wextra -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -I/opt/obs/include src/plugin-main.c -L/opt/obs/lib -lobs -static-libgcc -o dist/obs-placebo-shader.dll
+        x86_64-w64-mingw32-strip dist/obs-placebo-shader.dll
+        cp data/libplacebo_tonemap.effect dist/
+      '

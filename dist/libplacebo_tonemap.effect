@@ -1,0 +1,262 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+
+uniform int tone_map_curve = 0;         // 0 = BT.2390 EETF, 1 = Spline, 2 = Mobius, 3 = Reinhard
+uniform float src_peak_nits = 1000.0;
+uniform float dst_peak_nits = 203.0;
+uniform float exposure = 1.0;
+uniform float gamut_desat = 0.15;
+uniform bool input_is_pq = false;
+uniform float input_white_nits = 80.0;  // 80.0 for GS_CS_709_SCRGB, SDR white level for GS_CS_709_EXTENDED
+uniform int output_mode = 0;            // 0 = sRGB OETF, 1 = Linear [0..1], 2 = Linear scRGB
+uniform float scrgb_scale = 3.75;       // obs_get_video_sdr_white_level() / 80.0
+
+sampler_state linear_clamp {
+    Filter    = Linear;
+    AddressU  = Clamp;
+    AddressV  = Clamp;
+};
+
+struct VertData {
+    float4 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+    VertData v_out;
+    v_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+    v_out.uv  = v_in.uv;
+    return v_out;
+}
+
+float3 pq_to_linear_nits(float3 pq)
+{
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+
+    float3 p = pow(max(pq, 0.0), 1.0 / m2);
+    float3 num = max(p - c1, 0.0);
+    float3 den = max(c2 - c3 * p, 1e-6);
+    return pow(num / den, 1.0 / m1) * 10000.0;
+}
+
+float3 linear_to_srgb(float3 c)
+{
+    c = saturate(c);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, c));
+}
+
+float3 bt2020_to_bt709(float3 rgb)
+{
+    const float3x3 m = float3x3(
+         1.6604910, -0.5876411, -0.0728499,
+        -0.1245505,  1.1328999, -0.0083494,
+        -0.0181508, -0.1005789,  1.1187297
+    );
+    return mul(m, rgb);
+}
+
+float get_luma_709(float3 rgb)
+{
+    return dot(rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
+float linear_to_pq_norm(float nits)
+{
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+
+    float y = clamp(nits / 10000.0, 0.0, 1.0);
+    float ym = pow(y, m1);
+    return pow((c1 + c2 * ym) / (1.0 + c3 * ym), m2);
+}
+
+float pq_norm_to_linear_nits(float pq)
+{
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+
+    float p = pow(clamp(pq, 0.0, 1.0), 1.0 / m2);
+    float num = max(p - c1, 0.0);
+    float den = max(c2 - c3 * p, 1e-6);
+    return pow(num / den, 1.0 / m1) * 10000.0;
+}
+
+// ITU-R BT.2390 EETF (exact monotonic Hermite spline in PQ space)
+float tonemap_bt2390(float luma_nits, float src_max, float dst_max)
+{
+    if (src_max <= dst_max)
+        return min(luma_nits, dst_max);
+
+    float E1 = linear_to_pq_norm(luma_nits);
+    float maxLum = linear_to_pq_norm(src_max);
+    float maxDst = linear_to_pq_norm(dst_max);
+
+    float e = E1 / maxLum;
+    float max_e = maxDst / maxLum;
+
+    float ks = max(1.5 * max_e - 0.5, 0.0);
+    float e_out = e;
+
+    if (e > ks) {
+        float t = clamp((e - ks) / max(1.0 - ks, 1e-6), 0.0, 1.0);
+        float t2 = t * t;
+        float t3 = t2 * t;
+        float h00 =  2.0 * t3 - 3.0 * t2 + 1.0;
+        float h10 =        t3 - 2.0 * t2 + t;
+        float h01 = -2.0 * t3 + 3.0 * t2;
+        e_out = h00 * ks + h10 * (1.0 - ks) + h01 * max_e;
+    }
+
+    return pq_norm_to_linear_nits(e_out * maxLum);
+}
+
+// Monotonic Hermite spline in PQ space (mpv-style knee without overshoot)
+float tonemap_spline(float luma_nits, float src_max, float dst_max)
+{
+    if (src_max <= dst_max)
+        return min(luma_nits, dst_max);
+
+    float x = linear_to_pq_norm(luma_nits);
+    float x_max = linear_to_pq_norm(src_max);
+    float y_max = linear_to_pq_norm(dst_max);
+
+    float pivot = min(linear_to_pq_norm(dst_max * 0.45), y_max * 0.85);
+    if (x <= pivot)
+        return luma_nits;
+
+    float dx = max(x_max - pivot, 1e-6);
+    float dy = max(y_max - pivot, 1e-6);
+    float t = clamp((x - pivot) / dx, 0.0, 1.0);
+    float t2 = t * t;
+    float t3 = t2 * t;
+
+    // Clamp initial tangent to 2.8 * dy to guarantee strict monotonicity (zero overshoot)
+    float m0_t = min(dx, 2.8 * dy);
+
+    float h00 =  2.0 * t3 - 3.0 * t2 + 1.0;
+    float h10 =        t3 - 2.0 * t2 + t;
+    float h01 = -2.0 * t3 + 3.0 * t2;
+
+    float y = h00 * pivot + h10 * m0_t + h01 * y_max;
+    return pq_norm_to_linear_nits(y);
+}
+
+float tonemap_mobius(float luma_nits, float src_max, float dst_max)
+{
+    if (src_max <= dst_max)
+        return min(luma_nits, dst_max);
+
+    float x = luma_nits / dst_max;
+    float peak = src_max / dst_max;
+    const float j = 0.3;
+
+    if (x <= j)
+        return luma_nits;
+
+    float a = -j * j * (peak - 1.0) / (j * j - 2.0 * j + peak);
+    float b = (j * j - 2.0 * j * peak + peak) / max(peak - 1.0, 1e-6);
+    float y = (b * b + 2.0 * b * j + j * j) / (b - a) * (x + a) / (x + b);
+    return y * dst_max;
+}
+
+float tonemap_reinhard(float luma_nits, float src_max, float dst_max)
+{
+    if (src_max <= dst_max)
+        return min(luma_nits, dst_max);
+
+    float x = luma_nits / dst_max;
+    float peak = src_max / dst_max;
+    float y = x * (1.0 + x / (peak * peak)) / (1.0 + x);
+    return y * dst_max;
+}
+
+float3 gamut_map_perceptual(float3 rgb709, float luma_nits, float dst_max, float desat_strength)
+{
+    float luma_norm = saturate(luma_nits / max(dst_max, 1.0));
+    float desat = desat_strength * luma_norm * luma_norm;
+    rgb709 = lerp(rgb709, float3(luma_nits, luma_nits, luma_nits), desat);
+
+    // Pull negative wide-gamut scRGB primaries smoothly into BT.709 while preserving luminance
+    float min_c = min(rgb709.r, min(rgb709.g, rgb709.b));
+    if (min_c < 0.0) {
+        float luma = max(get_luma_709(rgb709), 0.0);
+        float coeff = luma / max(luma - min_c, 1e-6);
+        rgb709 = lerp(float3(luma, luma, luma), rgb709, saturate(coeff));
+    }
+
+    // Soft-compress channel peaks exceeding dst_max without hue-shifting hard clipping
+    float max_c = max(rgb709.r, max(rgb709.g, rgb709.b));
+    if (max_c > dst_max) {
+        float luma = min(get_luma_709(rgb709), dst_max);
+        float scale = (dst_max - luma) / max(max_c - luma, 1e-6);
+        rgb709 = lerp(float3(luma, luma, luma), rgb709, saturate(scale));
+    }
+
+    return rgb709;
+}
+
+float4 PSToneMap(VertData v_in) : TARGET
+{
+    float4 texel = image.Sample(linear_clamp, v_in.uv);
+    float3 rgb_nits;
+
+    if (input_is_pq) {
+        float3 bt2020_nits = pq_to_linear_nits(texel.rgb);
+        rgb_nits = bt2020_to_bt709(bt2020_nits);
+    } else {
+        // Keep negative scRGB wide-gamut primaries intact for perceptual gamut mapping
+        rgb_nits = texel.rgb * input_white_nits;
+    }
+
+    rgb_nits *= exposure;
+
+    float luma_in = max(get_luma_709(rgb_nits), 1e-6);
+    float luma_out = luma_in;
+
+    if (tone_map_curve == 0) {
+        luma_out = tonemap_bt2390(luma_in, src_peak_nits, dst_peak_nits);
+    } else if (tone_map_curve == 1) {
+        luma_out = tonemap_spline(luma_in, src_peak_nits, dst_peak_nits);
+    } else if (tone_map_curve == 2) {
+        luma_out = tonemap_mobius(luma_in, src_peak_nits, dst_peak_nits);
+    } else {
+        luma_out = tonemap_reinhard(luma_in, src_peak_nits, dst_peak_nits);
+    }
+
+    float scale = luma_out / luma_in;
+    float3 mapped_nits = rgb_nits * scale;
+
+    mapped_nits = gamut_map_perceptual(mapped_nits, luma_out, dst_peak_nits, gamut_desat);
+
+    float3 sdr_linear = saturate(mapped_nits / max(dst_peak_nits, 1.0));
+
+    if (output_mode == 0) {
+        return float4(linear_to_srgb(sdr_linear), texel.a);
+    } else if (output_mode == 2) {
+        return float4(sdr_linear * scrgb_scale, texel.a);
+    }
+
+    return float4(sdr_linear, texel.a);
+}
+
+technique Draw
+{
+    pass
+    {
+        vertex_shader = VSDefault(v_in);
+        pixel_shader  = PSToneMap(v_in);
+    }
+}
