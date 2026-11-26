@@ -1,5 +1,6 @@
 # libplacebo-obs-plugin
 * work in progress with assistance from Gemini AI
+* HDR to SDR tonemapping conversion using Libplacebo
 
 # Setup
 * copy content of dist to obs-plugins/64bit
